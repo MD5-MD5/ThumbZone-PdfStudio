@@ -20,6 +20,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -34,9 +35,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -44,6 +48,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import com.google.mlkit.vision.documentscanner.GmsDocumentScannerOptions
 import com.google.mlkit.vision.documentscanner.GmsDocumentScanning
 import com.google.mlkit.vision.documentscanner.GmsDocumentScanningResult
@@ -203,8 +208,11 @@ fun ThumbZonePdfStudioApp(sharedUris: MutableList<Uri>) {
     val toolMap = remember(allTools) { allTools.associateBy { it.id } }
 
     var pinnedIds by remember { mutableStateOf(loadPinnedIds(context)) }
-    var isEditingPins by remember { mutableStateOf(false) }
     var showAllToolsDialog by remember { mutableStateOf(false) }
+
+    // Drag-and-drop state for Thumb-Zone cards
+    var draggingId by remember { mutableStateOf<String?>(null) }
+    var dragOffset by remember { mutableStateOf(Offset.Zero) }
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var isBusy by remember { mutableStateOf(false) }
@@ -501,7 +509,7 @@ fun ThumbZonePdfStudioApp(sharedUris: MutableList<Uri>) {
                             }
                         }
 
-                        if (recentLogs.isNotEmpty() && !isEditingPins) {
+                        if (recentLogs.isNotEmpty()) {
                             Text(
                                 "RECENT",
                                 style = MaterialTheme.typography.labelMedium,
@@ -548,28 +556,12 @@ fun ThumbZonePdfStudioApp(sharedUris: MutableList<Uri>) {
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = if (isEditingPins) "ARRANGE PINS (${pinnedTools.size}/6)" else "PINNED TOOLS",
+                                text = "HOLD & DRAG TO MOVE",
                                 style = MaterialTheme.typography.labelMedium,
-                                color = if (isEditingPins) Color(0xFF93C5FD) else Color(0xFF8E96A4)
+                                color = Color(0xFF8E96A4)
                             )
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                if (isEditingPins) {
-                                    TextButton(onClick = { showAllToolsDialog = true }) {
-                                        Text("+ Pin", style = MaterialTheme.typography.labelMedium)
-                                    }
-                                }
-                                TextButton(onClick = { isEditingPins = !isEditingPins }) {
-                                    Icon(
-                                        if (isEditingPins) Icons.Rounded.Check else Icons.Rounded.Tune,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(15.dp)
-                                    )
-                                    Spacer(Modifier.width(4.dp))
-                                    Text(
-                                        if (isEditingPins) "Done" else "Arrange",
-                                        style = MaterialTheme.typography.labelMedium
-                                    )
-                                }
+                            TextButton(onClick = { showAllToolsDialog = true }) {
+                                Text("Manage Pins", style = MaterialTheme.typography.labelMedium)
                             }
                         }
 
@@ -582,84 +574,85 @@ fun ThumbZonePdfStudioApp(sharedUris: MutableList<Uri>) {
                             modifier = Modifier.padding(bottom = 14.dp)
                         ) {
                             itemsIndexed(pinnedTools, key = { _, item -> item.id }) { idx, tool ->
+                                val isDragging = draggingId == tool.id
                                 Card(
                                     shape = RoundedCornerShape(16.dp),
-                                    border = if (isEditingPins) BorderStroke(1.dp, Color(0xFF93C5FD).copy(alpha = 0.55f)) else null,
+                                    border = if (isDragging) BorderStroke(1.5.dp, Color(0xFF93C5FD)) else null,
                                     colors = CardDefaults.cardColors(containerColor = Color(0xFF12151A)),
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .height(if (isEditingPins) 122.dp else 98.dp)
-                                        .clickable(enabled = !isEditingPins) { triggerTool(tool.id) }
+                                        .height(98.dp)
+                                        .zIndex(if (isDragging) 10f else 0f)
+                                        .graphicsLayer {
+                                            if (isDragging) {
+                                                translationX = dragOffset.x
+                                                translationY = dragOffset.y
+                                                scaleX = 1.05f
+                                                scaleY = 1.05f
+                                            }
+                                        }
+                                        .pointerInput(tool.id, pinnedIds) {
+                                            detectDragGesturesAfterLongPress(
+                                                onDragStart = {
+                                                    draggingId = tool.id
+                                                    dragOffset = Offset.Zero
+                                                },
+                                                onDragEnd = {
+                                                    draggingId = null
+                                                    dragOffset = Offset.Zero
+                                                },
+                                                onDragCancel = {
+                                                    draggingId = null
+                                                    dragOffset = Offset.Zero
+                                                },
+                                                onDrag = { change, dragAmount ->
+                                                    change.consume()
+                                                    dragOffset += dragAmount
+                                                    val currentIdx = pinnedIds.indexOf(tool.id)
+                                                    if (currentIdx == -1) return@detectDragGesturesAfterLongPress
+
+                                                    var targetIdx = currentIdx
+                                                    if (dragOffset.x > 160f && currentIdx % 2 == 0 && currentIdx + 1 < pinnedIds.size) {
+                                                        targetIdx = currentIdx + 1
+                                                    } else if (dragOffset.x < -160f && currentIdx % 2 == 1) {
+                                                        targetIdx = currentIdx - 1
+                                                    } else if (dragOffset.y > 140f && currentIdx + 2 < pinnedIds.size) {
+                                                        targetIdx = currentIdx + 2
+                                                    } else if (dragOffset.y < -140f && currentIdx - 2 >= 0) {
+                                                        targetIdx = currentIdx - 2
+                                                    }
+
+                                                    if (targetIdx != currentIdx) {
+                                                        val updated = pinnedIds.toMutableList().apply {
+                                                            val moved = removeAt(currentIdx)
+                                                            add(targetIdx, moved)
+                                                        }
+                                                        pinnedIds = updated
+                                                        savePinnedIds(context, updated)
+                                                        dragOffset = Offset.Zero
+                                                    }
+                                                }
+                                            )
+                                        }
+                                        .clickable { triggerTool(tool.id) }
                                 ) {
                                     Column(
                                         modifier = Modifier.fillMaxSize().padding(12.dp),
                                         verticalArrangement = Arrangement.SpaceBetween
                                     ) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
+                                        Box(
+                                            modifier = Modifier
+                                                .size(30.dp)
+                                                .clip(RoundedCornerShape(9.dp))
+                                                .background(tool.accent.copy(alpha = 0.14f)),
+                                            contentAlignment = Alignment.Center
                                         ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(30.dp)
-                                                    .clip(RoundedCornerShape(9.dp))
-                                                    .background(tool.accent.copy(alpha = 0.14f)),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Icon(tool.icon, null, tint = tool.accent, modifier = Modifier.size(17.dp))
-                                            }
-                                            if (isEditingPins) {
-                                                Text("0${idx + 1}", style = MaterialTheme.typography.labelSmall, color = Color(0xFF8E96A4))
-                                            }
+                                            Icon(tool.icon, null, tint = tool.accent, modifier = Modifier.size(17.dp))
                                         }
 
                                         Column {
                                             Text(tool.title, style = MaterialTheme.typography.titleMedium)
                                             Text(tool.subtitle, style = MaterialTheme.typography.labelSmall, color = Color(0xFF8E96A4))
-                                        }
-
-                                        if (isEditingPins) {
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween
-                                            ) {
-                                                IconButton(
-                                                    modifier = Modifier.size(26.dp),
-                                                    enabled = idx > 0,
-                                                    onClick = {
-                                                        val updated = pinnedIds.toMutableList().apply {
-                                                            val item = removeAt(idx)
-                                                            add(idx - 1, item)
-                                                        }
-                                                        pinnedIds = updated
-                                                        savePinnedIds(context, updated)
-                                                    }
-                                                ) { Icon(Icons.Rounded.ArrowBack, "Move Left", modifier = Modifier.size(15.dp)) }
-
-                                                IconButton(
-                                                    modifier = Modifier.size(26.dp),
-                                                    enabled = idx < pinnedIds.lastIndex,
-                                                    onClick = {
-                                                        val updated = pinnedIds.toMutableList().apply {
-                                                            val item = removeAt(idx)
-                                                            add(idx + 1, item)
-                                                        }
-                                                        pinnedIds = updated
-                                                        savePinnedIds(context, updated)
-                                                    }
-                                                ) { Icon(Icons.Rounded.ArrowForward, "Move Right", modifier = Modifier.size(15.dp)) }
-
-                                                IconButton(
-                                                    modifier = Modifier.size(26.dp),
-                                                    enabled = pinnedIds.size > 1,
-                                                    onClick = {
-                                                        val updated = pinnedIds.toMutableList().apply { removeAt(idx) }
-                                                        pinnedIds = updated
-                                                        savePinnedIds(context, updated)
-                                                    }
-                                                ) { Icon(Icons.Rounded.Close, "Unpin", tint = Color(0xFFFCA5A5), modifier = Modifier.size(15.dp)) }
-                                            }
                                         }
                                     }
                                 }
