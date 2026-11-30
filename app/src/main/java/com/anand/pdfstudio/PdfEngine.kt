@@ -41,7 +41,7 @@ object PdfEngine {
         PDFBoxResourceLoader.init(context.applicationContext)
     }
 
-    /** 1. COMPRESS PDF (Quality, Max Dimension, Grayscale & Metadata Strip) */
+    /** 1. CRASH-SAFE COMPRESS PDF: Uses temp storage + pre-shrinks large images */
     suspend fun compressPdf(
         context: Context,
         inputUri: Uri,
@@ -53,21 +53,30 @@ object PdfEngine {
         val tempIn = copyUriToTemp(context, inputUri, "in_comp.pdf")
         val beforeBytes = tempIn.length()
 
-        PDDocument.load(tempIn).use { doc ->
+        PDDocument.load(tempIn, MemoryUsageSetting.setupTempFileOnly()).use { doc ->
             doc.documentInformation = PDDocumentInformation()
             for (page in doc.pages) {
                 val resources = page.resources ?: continue
                 for (name in resources.xObjectNames) {
-                    val xObj = resources.getXObject(name)
-                    if (xObj is PDImageXObject) {
-                        val bmp = xObj.image ?: continue
-                        val scaled = scaleBitmap(bmp, maxDimension)
-                        val processed = if (grayscale) toGrayscale(scaled) else scaled
-                        val compressed = JPEGFactory.createFromImage(doc, processed, jpegQuality / 100f)
-                        resources.put(name, compressed)
-                        if (processed !== scaled) processed.recycle()
-                        if (scaled !== bmp) scaled.recycle()
-                        bmp.recycle()
+                    try {
+                        val xObj = resources.getXObject(name)
+                        if (xObj is PDImageXObject) {
+                            // Shrink huge images BEFORE loading into phone memory
+                            val largestSide = maxOf(xObj.width, xObj.height)
+                            val subsampling = maxOf(1, largestSide / maxDimension)
+                            val bmp = xObj.getImage(null, subsampling) ?: continue
+
+                            val scaled = scaleBitmap(bmp, maxDimension)
+                            val processed = if (grayscale) toGrayscale(scaled) else scaled
+                            val compressed = JPEGFactory.createFromImage(doc, processed, jpegQuality / 100f)
+                            resources.put(name, compressed)
+
+                            if (processed !== scaled) processed.recycle()
+                            if (scaled !== bmp) scaled.recycle()
+                            bmp.recycle()
+                        }
+                    } catch (_: Throwable) {
+                        // Skip any single oversized/corrupted image instead of crashing
                     }
                 }
             }
@@ -78,7 +87,7 @@ object PdfEngine {
         Pair(beforeBytes, afterBytes)
     }
 
-    /** 2. SPLIT / EXTRACT PAGE RANGES ("1-3, 5, 8-10", "odd", "even", "reverse") */
+    /** 2. SPLIT / EXTRACT PAGE RANGES */
     suspend fun extractPageRange(
         context: Context,
         inputUri: Uri,
@@ -87,7 +96,7 @@ object PdfEngine {
     ): Int = withContext(Dispatchers.IO) {
         val tempIn = copyUriToTemp(context, inputUri, "in_split.pdf")
         var exportedCount = 0
-        PDDocument.load(tempIn).use { srcDoc ->
+        PDDocument.load(tempIn, MemoryUsageSetting.setupTempFileOnly()).use { srcDoc ->
             val total = srcDoc.numberOfPages
             val indices = parsePageIndices(rangeSpec, total)
             PDDocument().use { outDoc ->
@@ -130,7 +139,7 @@ object PdfEngine {
         return result.ifEmpty { (0 until totalPages).toList() }
     }
 
-    /** 3. WATERMARK STAMP (Diagonal semi-transparent text across all pages) */
+    /** 3. WATERMARK STAMP */
     suspend fun addTextWatermark(
         context: Context,
         inputUri: Uri,
@@ -139,7 +148,7 @@ object PdfEngine {
     ) = withContext(Dispatchers.IO) {
         val tempIn = copyUriToTemp(context, inputUri, "in_wm.pdf")
         val safeText = watermarkText.replace(Regex("[^\\x20-\\x7E]"), " ").ifBlank { "CONFIDENTIAL" }
-        PDDocument.load(tempIn).use { doc ->
+        PDDocument.load(tempIn, MemoryUsageSetting.setupTempFileOnly()).use { doc ->
             val gs = PDExtendedGraphicsState().apply { nonStrokingAlphaConstant = 0.22f }
             for (page in doc.pages) {
                 val rect = page.mediaBox
@@ -251,7 +260,7 @@ object PdfEngine {
 
         val mergedOut = File(context.cacheDir, "merged_result.pdf")
         merger.destinationFileName = mergedOut.absolutePath
-        merger.mergeDocuments(MemoryUsageSetting.setupMixed(32 * 1024 * 1024))
+        merger.mergeDocuments(MemoryUsageSetting.setupTempFileOnly())
 
         context.contentResolver.openOutputStream(outputUri)?.use { out ->
             mergedOut.inputStream().use { it.copyTo(out) }
@@ -260,7 +269,7 @@ object PdfEngine {
         mergedOut.delete()
     }
 
-    /** 6. PAGE THUMBNAILS + ORGANIZE (Rotate, Reorder, Delete) */
+    /** 6. PAGE THUMBNAILS + ORGANIZE */
     suspend fun renderPageThumbnails(context: Context, inputUri: Uri): List<Bitmap> =
         withContext(Dispatchers.IO) {
             val temp = copyUriToTemp(context, inputUri, "thumb_src.pdf")
@@ -292,7 +301,7 @@ object PdfEngine {
         plan: List<PageTransform>
     ) = withContext(Dispatchers.IO) {
         val temp = copyUriToTemp(context, inputUri, "org_src.pdf")
-        PDDocument.load(temp).use { srcDoc ->
+        PDDocument.load(temp, MemoryUsageSetting.setupTempFileOnly()).use { srcDoc ->
             PDDocument().use { outDoc ->
                 for (item in plan) {
                     val page = srcDoc.getPage(item.originalIndex)
@@ -316,7 +325,7 @@ object PdfEngine {
         allowCopy: Boolean
     ) = withContext(Dispatchers.IO) {
         val temp = copyUriToTemp(context, inputUri, "lock_src.pdf")
-        PDDocument.load(temp).use { doc ->
+        PDDocument.load(temp, MemoryUsageSetting.setupTempFileOnly()).use { doc ->
             val ap = AccessPermission().apply {
                 setCanPrint(allowPrint)
                 setCanExtractContent(allowCopy)
@@ -340,7 +349,7 @@ object PdfEngine {
         password: String
     ) = withContext(Dispatchers.IO) {
         val temp = copyUriToTemp(context, inputUri, "unlock_src.pdf")
-        PDDocument.load(temp, password).use { doc ->
+        PDDocument.load(temp, password, MemoryUsageSetting.setupTempFileOnly()).use { doc ->
             doc.isAllSecurityToBeRemoved = true
             context.contentResolver.openOutputStream(outputUri)?.use { doc.save(it) }
         }
@@ -352,7 +361,7 @@ object PdfEngine {
         val temp = copyUriToTemp(context, inputUri, "inspect_src.pdf")
         val sizeKb = temp.length() / 1024
         val report = try {
-            PDDocument.load(temp).use { doc ->
+            PDDocument.load(temp, MemoryUsageSetting.setupTempFileOnly()).use { doc ->
                 val p1 = if (doc.numberOfPages > 0) doc.getPage(0).mediaBox else null
                 val dim = if (p1 != null) "${p1.width.toInt()} × ${p1.height.toInt()} pt" else "Unknown"
                 val info = doc.documentInformation
