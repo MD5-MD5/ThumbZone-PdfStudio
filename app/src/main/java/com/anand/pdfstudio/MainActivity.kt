@@ -20,9 +20,11 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -47,6 +49,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.TextStyle
@@ -246,6 +249,18 @@ private fun resolveDisplayName(context: Context, uri: Uri, fallback: String): St
     }
 }
 
+private fun resolveBaseName(context: Context, uri: Uri, fallbackBase: String = "Document"): String {
+    val fullName = resolveDisplayName(context, uri, fallbackBase)
+    val dotIdx = fullName.lastIndexOf('.')
+    val rawBase = if (dotIdx > 0) fullName.substring(0, dotIdx) else fullName
+    val cleaned = rawBase.replace(Regex("[^A-Za-z0-9._\\- ]"), "_").trim()
+    return cleaned.ifBlank { fallbackBase }
+}
+
+private fun buildActionFileName(baseName: String, actionTag: String): String {
+    return "${baseName}_${actionTag}.pdf"
+}
+
 private fun resolveFolderHint(context: Context, uri: Uri): String {
     return try {
         if (DocumentsContract.isDocumentUri(context, uri)) {
@@ -269,7 +284,7 @@ private fun openPdfFile(context: Context, uri: Uri) {
         }
         context.startActivity(Intent.createChooser(intent, "Open PDF"))
     } catch (_: Throwable) {
-        Toast.makeText(context, "Could not open file directly. Try Locate Folder.", Toast.LENGTH_SHORT).show()
+        Toast.makeText(context, "Could not open file directly. Try Locate.", Toast.LENGTH_SHORT).show()
     }
 }
 
@@ -316,7 +331,7 @@ private fun sharePdfFile(context: Context, uri: Uri) {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun ThumbZonePdfStudioApp(sharedUris: MutableList<Uri>) {
     val context = LocalContext.current
@@ -328,13 +343,13 @@ fun ThumbZonePdfStudioApp(sharedUris: MutableList<Uri>) {
             ToolCatalogItem("compress", "Compress", "Compact & target KB", Icons.Rounded.Compress, Color(0xFF93C5FD)),
             ToolCatalogItem("split", "Split / Extract", "Ranges & parity", Icons.Rounded.CallSplit, Color(0xFFFDE68A)),
             ToolCatalogItem("merge", "Merge", "PDFs & images", Icons.Rounded.MergeType, Color(0xFF86EFAC)),
-            ToolCatalogItem("organize", "Pages", "Drag & reorder", Icons.Rounded.GridView, Color(0xFFFDBA74)),
-            ToolCatalogItem("ocr_img", "OCR Scan", "PDFs & images", Icons.Rounded.DocumentScanner, Color(0xFFD8B4FE)),
+            ToolCatalogItem("organize", "Pages", "Bulk & drag reorder", Icons.Rounded.GridView, Color(0xFFFDBA74)),
+            ToolCatalogItem("ocr_img", "OCR Scan", "On-demand OCR", Icons.Rounded.DocumentScanner, Color(0xFFD8B4FE)),
             ToolCatalogItem("protect", "Lock PDF", "128-bit password", Icons.Rounded.Lock, Color(0xFFFCA5A5)),
             ToolCatalogItem("watermark", "Watermark", "Diagonal label", Icons.Rounded.BrandingWatermark, Color(0xFF67E8F9)),
             ToolCatalogItem("unlock", "Unlock", "Remove password", Icons.Rounded.LockOpen, Color(0xFFA7F3D0)),
             ToolCatalogItem("inspect", "Inspector", "Metadata & pages", Icons.Rounded.Info, Color(0xFFBAE6FD)),
-            ToolCatalogItem("scan", "Camera", "Auto-crop OCR", Icons.Rounded.CameraAlt, Color(0xFF99F6E4))
+            ToolCatalogItem("scan", "Camera", "Scan first, OCR later", Icons.Rounded.CameraAlt, Color(0xFF99F6E4))
         )
     }
     val toolMap = remember(allTools) { allTools.associateBy { it.id } }
@@ -350,8 +365,11 @@ fun ThumbZonePdfStudioApp(sharedUris: MutableList<Uri>) {
 
     var activeDialog by remember { mutableStateOf<String?>(null) }
     var pickedSingleUri by remember { mutableStateOf<Uri?>(null) }
+    var pickedSingleBaseName by remember { mutableStateOf("Document") }
+    var activeScanUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
+    var activeScanBaseName by remember { mutableStateOf("Scanned_Doc") }
 
-    // Compression controls ("compact", "balanced", "target")
+    // Compression controls
     var compressMode by remember { mutableStateOf("balanced") }
     var compressQuality by remember { mutableFloatStateOf(65f) }
     var compressMaxDim by remember { mutableFloatStateOf(1400f) }
@@ -369,11 +387,19 @@ fun ThumbZonePdfStudioApp(sharedUris: MutableList<Uri>) {
     var allowPrint by remember { mutableStateOf(true) }
     var allowCopy by remember { mutableStateOf(false) }
 
-    // Pages organizer state
+    // Pages organizer + bulk selection + full preview state
     var pageThumbs by remember { mutableStateOf<List<Bitmap>>(emptyList()) }
     var pagePlan by remember { mutableStateOf<List<PdfEngine.PageTransform>>(emptyList()) }
+    var selectedOriginalIndices by remember { mutableStateOf(setOf<Int>()) }
+    var previewOriginalIndex by remember { mutableStateOf<Int?>(null) }
+    var fullPreviewBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var isLoadingPreview by remember { mutableStateOf(false) }
+
+    // Single-slot move & bulk move/reorder dialogs
     var movePageIndexTarget by remember { mutableStateOf<Int?>(null) }
     var movePagePosInput by remember { mutableStateOf("") }
+    var showBulkMoveDialog by remember { mutableStateOf(false) }
+    var bulkMovePosInput by remember { mutableStateOf("1") }
     var showBatchOrderDialog by remember { mutableStateOf(false) }
     var batchOrderInput by remember { mutableStateOf("") }
 
@@ -406,19 +432,42 @@ fun ThumbZonePdfStudioApp(sharedUris: MutableList<Uri>) {
     }
 
     val pickForCompress = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) { pickedSingleUri = uri; activeDialog = "compress" }
+        if (uri != null) {
+            pickedSingleUri = uri
+            pickedSingleBaseName = resolveBaseName(context, uri, "Document")
+            activeDialog = "compress"
+        }
     }
     val pickForSplit = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) { pickedSingleUri = uri; activeDialog = "split" }
+        if (uri != null) {
+            pickedSingleUri = uri
+            pickedSingleBaseName = resolveBaseName(context, uri, "Document")
+            activeDialog = "split"
+        }
     }
     val pickForWatermark = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) { pickedSingleUri = uri; activeDialog = "watermark" }
+        if (uri != null) {
+            pickedSingleUri = uri
+            pickedSingleBaseName = resolveBaseName(context, uri, "Document")
+            activeDialog = "watermark"
+        }
     }
     val pickForLock = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) { pickedSingleUri = uri; userPwd = ""; ownerPwd = ""; activeDialog = "protect" }
+        if (uri != null) {
+            pickedSingleUri = uri
+            pickedSingleBaseName = resolveBaseName(context, uri, "Document")
+            userPwd = ""
+            ownerPwd = ""
+            activeDialog = "protect"
+        }
     }
     val pickForUnlock = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) { pickedSingleUri = uri; unlockPwd = ""; activeDialog = "unlock" }
+        if (uri != null) {
+            pickedSingleUri = uri
+            pickedSingleBaseName = resolveBaseName(context, uri, "Document")
+            unlockPwd = ""
+            activeDialog = "unlock"
+        }
     }
     val pickForInspect = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
@@ -433,6 +482,8 @@ fun ThumbZonePdfStudioApp(sharedUris: MutableList<Uri>) {
     val pickForOrganize = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             pickedSingleUri = uri
+            pickedSingleBaseName = resolveBaseName(context, uri, "Document")
+            selectedOriginalIndices = emptySet()
             scope.launch {
                 isBusy = true
                 val thumbs = PdfEngine.renderPageThumbnails(context, uri)
@@ -445,34 +496,36 @@ fun ThumbZonePdfStudioApp(sharedUris: MutableList<Uri>) {
     }
     val pickFilesForMerge = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) {
+            val base = resolveBaseName(context, uris.first(), "Merged")
+            val outName = buildActionFileName(base, "Merged")
             pendingSaveAction = { outUri ->
                 scope.launch {
                     isBusy = true
                     val sz = PdfEngine.mergeFiles(context, uris, outUri) / 1024
-                    recordOutput(outUri, "Merged_Document.pdf", "Merged ${uris.size} files · ${sz} KB")
+                    recordOutput(outUri, outName, "Merged ${uris.size} files · ${sz} KB")
                     isBusy = false
                 }
             }
-            saveFileLauncher.launch("Merged_Document.pdf")
+            saveFileLauncher.launch(outName)
         }
     }
-    // Accepts BOTH scanned PDFs and Images for OCR
-    val pickFilesForOcr = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+    // Scans / imports first WITHOUT automatic OCR; offers explicit Run OCR button afterward
+    val pickFilesForScanOrOcr = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) {
+            val base = resolveBaseName(context, uris.first(), "Scanned_Doc")
+            val outName = buildActionFileName(base, "Scanned")
+            activeScanUris = uris
+            activeScanBaseName = base
             pendingSaveAction = { outUri ->
                 scope.launch {
                     isBusy = true
-                    val (text, bytes) = PdfEngine.createSearchablePdfAndText(context, uris, outUri)
-                    val sz = bytes / 1024
-                    recordOutput(outUri, "OCR_Searchable.pdf", "${sz} KB · Searchable OCR")
+                    val (pages, bytes) = PdfEngine.createPdfFromFilesWithoutOcr(context, uris, outUri)
+                    recordOutput(outUri, outName, "$pages pages · ${bytes / 1024} KB (No OCR)")
                     isBusy = false
-                    if (text.isNotBlank()) {
-                        extractedOcrText = text
-                        activeDialog = "ocr_text"
-                    }
+                    activeDialog = "scan_ready_prompt_ocr"
                 }
             }
-            saveFileLauncher.launch("OCR_Searchable.pdf")
+            saveFileLauncher.launch(outName)
         }
     }
 
@@ -483,20 +536,20 @@ fun ThumbZonePdfStudioApp(sharedUris: MutableList<Uri>) {
             val scanResult = GmsDocumentScanningResult.fromActivityResultIntent(result.data)
             val pageUris = scanResult?.pages?.map { it.imageUri } ?: emptyList()
             if (pageUris.isNotEmpty()) {
+                val base = "Camera_Scan"
+                val outName = buildActionFileName(base, "Scanned")
+                activeScanUris = pageUris
+                activeScanBaseName = base
                 pendingSaveAction = { outUri ->
                     scope.launch {
                         isBusy = true
-                        val (text, bytes) = PdfEngine.createSearchablePdfAndText(context, pageUris, outUri)
-                        val sz = bytes / 1024
-                        recordOutput(outUri, "Scanned_OCR_Doc.pdf", "${pageUris.size}p · ${sz} KB · OCR")
+                        val (pages, bytes) = PdfEngine.createPdfFromFilesWithoutOcr(context, pageUris, outUri)
+                        recordOutput(outUri, outName, "$pages pages · ${bytes / 1024} KB (No OCR)")
                         isBusy = false
-                        if (text.isNotBlank()) {
-                            extractedOcrText = text
-                            activeDialog = "ocr_text"
-                        }
+                        activeDialog = "scan_ready_prompt_ocr"
                     }
                 }
-                saveFileLauncher.launch("Scanned_OCR_Doc.pdf")
+                saveFileLauncher.launch(outName)
             }
         }
     }
@@ -519,20 +572,60 @@ fun ThumbZonePdfStudioApp(sharedUris: MutableList<Uri>) {
             }
     }
 
+    fun triggerOcrOnDemand(uris: List<Uri>, baseName: String) {
+        if (uris.isEmpty()) return
+        val outName = buildActionFileName(baseName, "OCR")
+        pendingSaveAction = { outUri ->
+            scope.launch {
+                isBusy = true
+                val (text, bytes) = PdfEngine.runOcrOnFiles(context, uris, outUri)
+                recordOutput(outUri, outName, "${bytes / 1024} KB · Searchable OCR")
+                isBusy = false
+                if (text.isNotBlank()) {
+                    extractedOcrText = text
+                    activeDialog = "ocr_text"
+                } else {
+                    Toast.makeText(context, "Searchable OCR PDF saved", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        saveFileLauncher.launch(outName)
+    }
+
     fun triggerTool(id: String, preselectedUris: List<Uri>? = null) {
         showAllToolsDialog = false
         val firstUri = preselectedUris?.firstOrNull()
         when (id) {
-            "compress" -> if (firstUri != null) { pickedSingleUri = firstUri; activeDialog = "compress" }
-                else pickForCompress.launch(arrayOf("application/pdf"))
-            "split" -> if (firstUri != null) { pickedSingleUri = firstUri; activeDialog = "split" }
-                else pickForSplit.launch(arrayOf("application/pdf"))
-            "watermark" -> if (firstUri != null) { pickedSingleUri = firstUri; activeDialog = "watermark" }
-                else pickForWatermark.launch(arrayOf("application/pdf"))
-            "protect" -> if (firstUri != null) { pickedSingleUri = firstUri; userPwd = ""; ownerPwd = ""; activeDialog = "protect" }
-                else pickForLock.launch(arrayOf("application/pdf"))
-            "unlock" -> if (firstUri != null) { pickedSingleUri = firstUri; unlockPwd = ""; activeDialog = "unlock" }
-                else pickForUnlock.launch(arrayOf("application/pdf"))
+            "compress" -> if (firstUri != null) {
+                pickedSingleUri = firstUri
+                pickedSingleBaseName = resolveBaseName(context, firstUri, "Document")
+                activeDialog = "compress"
+            } else pickForCompress.launch(arrayOf("application/pdf"))
+
+            "split" -> if (firstUri != null) {
+                pickedSingleUri = firstUri
+                pickedSingleBaseName = resolveBaseName(context, firstUri, "Document")
+                activeDialog = "split"
+            } else pickForSplit.launch(arrayOf("application/pdf"))
+
+            "watermark" -> if (firstUri != null) {
+                pickedSingleUri = firstUri
+                pickedSingleBaseName = resolveBaseName(context, firstUri, "Document")
+                activeDialog = "watermark"
+            } else pickForWatermark.launch(arrayOf("application/pdf"))
+
+            "protect" -> if (firstUri != null) {
+                pickedSingleUri = firstUri
+                pickedSingleBaseName = resolveBaseName(context, firstUri, "Document")
+                userPwd = ""; ownerPwd = ""; activeDialog = "protect"
+            } else pickForLock.launch(arrayOf("application/pdf"))
+
+            "unlock" -> if (firstUri != null) {
+                pickedSingleUri = firstUri
+                pickedSingleBaseName = resolveBaseName(context, firstUri, "Document")
+                unlockPwd = ""; activeDialog = "unlock"
+            } else pickForUnlock.launch(arrayOf("application/pdf"))
+
             "inspect" -> if (firstUri != null) {
                 scope.launch {
                     isBusy = true
@@ -541,8 +634,11 @@ fun ThumbZonePdfStudioApp(sharedUris: MutableList<Uri>) {
                     activeDialog = "inspect"
                 }
             } else pickForInspect.launch(arrayOf("application/pdf"))
+
             "organize" -> if (firstUri != null) {
                 pickedSingleUri = firstUri
+                pickedSingleBaseName = resolveBaseName(context, firstUri, "Document")
+                selectedOriginalIndices = emptySet()
                 scope.launch {
                     isBusy = true
                     val thumbs = PdfEngine.renderPageThumbnails(context, firstUri)
@@ -552,29 +648,26 @@ fun ThumbZonePdfStudioApp(sharedUris: MutableList<Uri>) {
                     selectedTab = 2
                 }
             } else pickForOrganize.launch(arrayOf("application/pdf"))
+
             "merge" -> if (!preselectedUris.isNullOrEmpty()) {
+                val base = resolveBaseName(context, preselectedUris.first(), "Merged")
+                val outName = buildActionFileName(base, "Merged")
                 pendingSaveAction = { outUri ->
                     scope.launch {
                         isBusy = true
                         val sz = PdfEngine.mergeFiles(context, preselectedUris, outUri) / 1024
-                        recordOutput(outUri, "Merged_Shared.pdf", "Merged ${preselectedUris.size} files · ${sz} KB")
+                        recordOutput(outUri, outName, "Merged ${preselectedUris.size} files · ${sz} KB")
                         isBusy = false
                     }
                 }
-                saveFileLauncher.launch("Merged_Shared.pdf")
+                saveFileLauncher.launch(outName)
             } else pickFilesForMerge.launch(arrayOf("application/pdf", "image/*"))
+
             "ocr_img" -> if (!preselectedUris.isNullOrEmpty()) {
-                pendingSaveAction = { outUri ->
-                    scope.launch {
-                        isBusy = true
-                        val (text, bytes) = PdfEngine.createSearchablePdfAndText(context, preselectedUris, outUri)
-                        recordOutput(outUri, "OCR_Shared.pdf", "${bytes / 1024} KB · Searchable OCR")
-                        isBusy = false
-                        if (text.isNotBlank()) { extractedOcrText = text; activeDialog = "ocr_text" }
-                    }
-                }
-                saveFileLauncher.launch("OCR_Shared.pdf")
-            } else pickFilesForOcr.launch(arrayOf("application/pdf", "image/*"))
+                val base = resolveBaseName(context, preselectedUris.first(), "Document")
+                triggerOcrOnDemand(preselectedUris, base)
+            } else pickFilesForScanOrOcr.launch(arrayOf("application/pdf", "image/*"))
+
             "scan" -> launchCameraScanner()
         }
     }
@@ -644,7 +737,6 @@ fun ThumbZonePdfStudioApp(sharedUris: MutableList<Uri>) {
 
             when (selectedTab) {
                 0 -> {
-                    // Smooth grid-level drag state (never restarts mid-drag!)
                     val thumbGridState = rememberLazyGridState()
                     val latestPinnedIds by rememberUpdatedState(pinnedIds)
                     var draggedPinKey by remember { mutableStateOf<Any?>(null) }
@@ -656,7 +748,6 @@ fun ThumbZonePdfStudioApp(sharedUris: MutableList<Uri>) {
                             .padding(horizontal = 16.dp),
                         verticalArrangement = Arrangement.Bottom
                     ) {
-                        // Done PDF banner with Open, Locate Folder, and Share
                         lastCompletedRecord?.let { done ->
                             val doneUri = remember(done.uriString) { Uri.parse(done.uriString) }
                             Card(
@@ -845,13 +936,12 @@ fun ThumbZonePdfStudioApp(sharedUris: MutableList<Uri>) {
                 }
 
                 2 -> {
-                    // Pages tab: Smooth finger drag-and-drop OR number inputs (zero arrows!)
                     val pageGridState = rememberLazyGridState()
                     val latestPagePlan by rememberUpdatedState(pagePlan)
                     var draggedPageKey by remember { mutableStateOf<Any?>(null) }
                     var pageDragDelta by remember { mutableStateOf(Offset.Zero) }
 
-                    Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+                    Column(modifier = Modifier.fillMaxSize().padding(12.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -861,27 +951,123 @@ fun ThumbZonePdfStudioApp(sharedUris: MutableList<Uri>) {
                                 Text("Load PDF", style = MaterialTheme.typography.labelMedium)
                             }
                             if (pagePlan.isNotEmpty() && pickedSingleUri != null) {
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    OutlinedButton(onClick = {
-                                        batchOrderInput = pagePlan.indices.joinToString(", ") { "${it + 1}" }
-                                        showBatchOrderDialog = true
-                                    }) {
-                                        Text("Order", style = MaterialTheme.typography.labelMedium)
-                                    }
-                                    Button(onClick = {
-                                        val src = pickedSingleUri!!
-                                        pendingSaveAction = { outUri ->
-                                            scope.launch {
-                                                isBusy = true
-                                                PdfEngine.saveOrganizedPages(context, src, outUri, pagePlan)
-                                                recordOutput(outUri, "Organized_Document.pdf", "${pagePlan.size} pages organized")
-                                                isBusy = false
-                                                selectedTab = 0
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    OutlinedButton(
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        onClick = {
+                                            selectedOriginalIndices = if (selectedOriginalIndices.size == pagePlan.size) {
+                                                emptySet()
+                                            } else {
+                                                pagePlan.map { it.originalIndex }.toSet()
                                             }
                                         }
-                                        saveFileLauncher.launch("Organized_Document.pdf")
-                                    }) {
+                                    ) {
+                                        Text(
+                                            if (selectedOriginalIndices.size == pagePlan.size) "None" else "All (${pagePlan.size})",
+                                            style = MaterialTheme.typography.labelMedium
+                                        )
+                                    }
+                                    OutlinedButton(
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        onClick = {
+                                            batchOrderInput = pagePlan.indices.joinToString(", ") { "${it + 1}" }
+                                            showBatchOrderDialog = true
+                                        }
+                                    ) {
+                                        Text("Order", style = MaterialTheme.typography.labelMedium)
+                                    }
+                                    Button(
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        onClick = {
+                                            val src = pickedSingleUri!!
+                                            val outName = buildActionFileName(pickedSingleBaseName, "Organized")
+                                            pendingSaveAction = { outUri ->
+                                                scope.launch {
+                                                    isBusy = true
+                                                    PdfEngine.saveOrganizedPages(context, src, outUri, pagePlan)
+                                                    recordOutput(outUri, outName, "${pagePlan.size} pages organized")
+                                                    isBusy = false
+                                                    selectedTab = 0
+                                                }
+                                            }
+                                            saveFileLauncher.launch(outName)
+                                        }
+                                    ) {
                                         Text("Save (${pagePlan.size}p)", style = MaterialTheme.typography.labelMedium)
+                                    }
+                                }
+                            }
+                        }
+
+                        // Bulk actions toolbar when pages are checked
+                        if (selectedOriginalIndices.isNotEmpty() && pickedSingleUri != null) {
+                            Spacer(Modifier.height(8.dp))
+                            Card(
+                                colors = CardDefaults.cardColors(containerColor = Color(0xFF172554)),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(8.dp)) {
+                                    Text(
+                                        "${selectedOriginalIndices.size} selected",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = Color(0xFF93C5FD)
+                                    )
+                                    Spacer(Modifier.height(4.dp))
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        FilledTonalButton(
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                            modifier = Modifier.height(30.dp),
+                                            onClick = {
+                                                pagePlan = pagePlan.map { item ->
+                                                    if (item.originalIndex in selectedOriginalIndices) {
+                                                        item.copy(rotationDegrees = (item.rotationDegrees + 90) % 360)
+                                                    } else item
+                                                }
+                                            }
+                                        ) { Text("Rotate", style = MaterialTheme.typography.labelSmall) }
+
+                                        FilledTonalButton(
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                            modifier = Modifier.height(30.dp),
+                                            onClick = {
+                                                bulkMovePosInput = "1"
+                                                showBulkMoveDialog = true
+                                            }
+                                        ) { Text("Move", style = MaterialTheme.typography.labelSmall) }
+
+                                        FilledTonalButton(
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                            modifier = Modifier.height(30.dp),
+                                            onClick = {
+                                                val src = pickedSingleUri!!
+                                                val extractedPlan = pagePlan.filter { it.originalIndex in selectedOriginalIndices }
+                                                val outName = buildActionFileName(pickedSingleBaseName, "Extracted")
+                                                pendingSaveAction = { outUri ->
+                                                    scope.launch {
+                                                        isBusy = true
+                                                        PdfEngine.saveOrganizedPages(context, src, outUri, extractedPlan)
+                                                        recordOutput(outUri, outName, "Extracted ${extractedPlan.size} pages")
+                                                        isBusy = false
+                                                        selectedTab = 0
+                                                    }
+                                                }
+                                                saveFileLauncher.launch(outName)
+                                            }
+                                        ) { Text("Extract", style = MaterialTheme.typography.labelSmall) }
+
+                                        FilledTonalButton(
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                            modifier = Modifier.height(30.dp),
+                                            onClick = {
+                                                val removed = selectedOriginalIndices
+                                                pagePlan = pagePlan.filterNot { it.originalIndex in removed }
+                                                selectedOriginalIndices = emptySet()
+                                            }
+                                        ) { Text("Delete", style = MaterialTheme.typography.labelSmall, color = Color(0xFFFCA5A5)) }
                                     }
                                 }
                             }
@@ -890,17 +1076,17 @@ fun ThumbZonePdfStudioApp(sharedUris: MutableList<Uri>) {
                         if (pagePlan.isNotEmpty()) {
                             Spacer(Modifier.height(6.dp))
                             Text(
-                                "Hold & drag pages to reorder, or tap # badge to type position",
+                                "Hold & drag to move · Long-press preview for full view · Tap # to set slot",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = Color(0xFF8E96A4)
                             )
                         }
 
-                        Spacer(Modifier.height(10.dp))
+                        Spacer(Modifier.height(8.dp))
                         if (pagePlan.isEmpty()) {
                             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                 Text(
-                                    "Load a PDF to drag, type order, rotate, or delete pages",
+                                    "Load a PDF to select, preview, drag, or order pages",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = Color(0xFF8E96A4)
                                 )
@@ -976,8 +1162,13 @@ fun ThumbZonePdfStudioApp(sharedUris: MutableList<Uri>) {
                                 itemsIndexed(pagePlan, key = { _, item -> item.originalIndex }) { idx, item ->
                                     val bmp = pageThumbs.getOrNull(item.originalIndex)
                                     val isDragging = draggedPageKey == item.originalIndex
+                                    val isChecked = item.originalIndex in selectedOriginalIndices
+
                                     Card(
-                                        border = if (isDragging) BorderStroke(1.5.dp, Color(0xFF93C5FD)) else null,
+                                        border = BorderStroke(
+                                            width = if (isDragging || isChecked) 1.5.dp else 0.dp,
+                                            color = if (isDragging) Color(0xFF93C5FD) else if (isChecked) Color(0xFF60A5FA) else Color.Transparent
+                                        ),
                                         colors = CardDefaults.cardColors(containerColor = Color(0xFF12151A)),
                                         modifier = Modifier
                                             .then(if (isDragging) Modifier else Modifier.animateItem())
@@ -1000,7 +1191,18 @@ fun ThumbZonePdfStudioApp(sharedUris: MutableList<Uri>) {
                                                 horizontalArrangement = Arrangement.SpaceBetween,
                                                 verticalAlignment = Alignment.CenterVertically
                                             ) {
-                                                // Tap position badge to type exact new slot number
+                                                Checkbox(
+                                                    checked = isChecked,
+                                                    onCheckedChange = { checked ->
+                                                        selectedOriginalIndices = if (checked) {
+                                                            selectedOriginalIndices + item.originalIndex
+                                                        } else {
+                                                            selectedOriginalIndices - item.originalIndex
+                                                        }
+                                                    },
+                                                    modifier = Modifier.size(28.dp)
+                                                )
+
                                                 Surface(
                                                     shape = RoundedCornerShape(8.dp),
                                                     color = Color(0xFF1E3A8A),
@@ -1016,20 +1218,59 @@ fun ThumbZonePdfStudioApp(sharedUris: MutableList<Uri>) {
                                                         color = Color.White
                                                     )
                                                 }
+
                                                 Text(
-                                                    "Orig ${item.originalIndex + 1}",
+                                                    "P${item.originalIndex + 1}",
                                                     style = MaterialTheme.typography.labelSmall,
                                                     color = Color(0xFF8E96A4)
                                                 )
                                             }
+
                                             Spacer(Modifier.height(6.dp))
+
                                             if (bmp != null) {
-                                                Image(
-                                                    bitmap = bmp.asImageBitmap(),
-                                                    contentDescription = null,
-                                                    modifier = Modifier.height(132.dp).rotate(item.rotationDegrees.toFloat())
-                                                )
+                                                Box(
+                                                    modifier = Modifier
+                                                        .height(132.dp)
+                                                        .fillMaxWidth()
+                                                        .combinedClickable(
+                                                            onClick = {
+                                                                selectedOriginalIndices = if (isChecked) {
+                                                                    selectedOriginalIndices - item.originalIndex
+                                                                } else {
+                                                                    selectedOriginalIndices + item.originalIndex
+                                                                }
+                                                            },
+                                                            onLongClick = {
+                                                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                                previewOriginalIndex = item.originalIndex
+                                                                fullPreviewBitmap = null
+                                                                isLoadingPreview = true
+                                                                val srcUri = pickedSingleUri
+                                                                if (srcUri != null) {
+                                                                    scope.launch {
+                                                                        fullPreviewBitmap = PdfEngine.renderSingleFullPage(
+                                                                            context,
+                                                                            srcUri,
+                                                                            item.originalIndex
+                                                                        )
+                                                                        isLoadingPreview = false
+                                                                    }
+                                                                }
+                                                            }
+                                                        ),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Image(
+                                                        bitmap = bmp.asImageBitmap(),
+                                                        contentDescription = null,
+                                                        modifier = Modifier
+                                                            .fillMaxSize()
+                                                            .rotate(item.rotationDegrees.toFloat())
+                                                    )
+                                                }
                                             }
+
                                             Row(
                                                 horizontalArrangement = Arrangement.SpaceEvenly,
                                                 modifier = Modifier.fillMaxWidth()
@@ -1041,6 +1282,7 @@ fun ThumbZonePdfStudioApp(sharedUris: MutableList<Uri>) {
                                                 }) { Icon(Icons.Rounded.RotateRight, "Rotate") }
 
                                                 IconButton(onClick = {
+                                                    selectedOriginalIndices = selectedOriginalIndices - item.originalIndex
                                                     pagePlan = pagePlan.toMutableList().apply { removeAt(idx) }
                                                 }) { Icon(Icons.Rounded.DeleteOutline, "Delete", tint = Color(0xFFFCA5A5)) }
                                             }
@@ -1053,6 +1295,50 @@ fun ThumbZonePdfStudioApp(sharedUris: MutableList<Uri>) {
                 }
             }
         }
+    }
+
+    // Full-page preview modal on tap-and-hold in Pages tab
+    if (previewOriginalIndex != null) {
+        val pIdx = previewOriginalIndex!!
+        val fallbackBmp = pageThumbs.getOrNull(pIdx)
+        val displayBmp = fullPreviewBitmap ?: fallbackBmp
+        val rotDeg = pagePlan.firstOrNull { it.originalIndex == pIdx }?.rotationDegrees ?: 0
+
+        AlertDialog(
+            onDismissRequest = {
+                previewOriginalIndex = null
+                fullPreviewBitmap = null
+            },
+            title = { Text("Page ${pIdx + 1} Preview", style = MaterialTheme.typography.titleLarge) },
+            text = {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 260.dp, max = 460.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (displayBmp != null) {
+                        Image(
+                            bitmap = displayBmp.asImageBitmap(),
+                            contentDescription = "Full Page Preview",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .rotate(rotDeg.toFloat())
+                        )
+                    }
+                    if (isLoadingPreview) {
+                        CircularProgressIndicator(modifier = Modifier.align(Alignment.TopEnd).size(24.dp))
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    previewOriginalIndex = null
+                    fullPreviewBitmap = null
+                }) { Text("Close") }
+            }
+        )
     }
 
     // Move single page by typing its new slot number
@@ -1087,6 +1373,36 @@ fun ThumbZonePdfStudioApp(sharedUris: MutableList<Uri>) {
         )
     }
 
+    // Bulk move checked pages together to a chosen position
+    if (showBulkMoveDialog) {
+        AlertDialog(
+            onDismissRequest = { showBulkMoveDialog = false },
+            title = { Text("Move ${selectedOriginalIndices.size} Selected Pages", style = MaterialTheme.typography.titleLarge) },
+            text = {
+                OutlinedTextField(
+                    value = bulkMovePosInput,
+                    onValueChange = { bulkMovePosInput = it.filter { ch -> ch.isDigit() } },
+                    label = { Text("Insert at position (1 to ${pagePlan.size})") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val movingItems = pagePlan.filter { it.originalIndex in selectedOriginalIndices }
+                    val remainingItems = pagePlan.filterNot { it.originalIndex in selectedOriginalIndices }
+                    val insertPos = ((bulkMovePosInput.toIntOrNull() ?: 1) - 1).coerceIn(0, remainingItems.size)
+                    val combined = remainingItems.toMutableList().apply {
+                        addAll(insertPos, movingItems)
+                    }
+                    pagePlan = combined
+                    showBulkMoveDialog = false
+                }) { Text("Move") }
+            },
+            dismissButton = { TextButton(onClick = { showBulkMoveDialog = false }) { Text("Cancel") } }
+        )
+    }
+
     // Type full page sequence directly (e.g. 3, 1, 2, 4)
     if (showBatchOrderDialog) {
         AlertDialog(
@@ -1095,7 +1411,7 @@ fun ThumbZonePdfStudioApp(sharedUris: MutableList<Uri>) {
             text = {
                 Column {
                     Text(
-                        "Type current page numbers in your desired order (e.g., 3, 1, 2, 4)",
+                        "Type current page numbers in order (e.g., 3, 1, 2, 4)",
                         style = MaterialTheme.typography.labelSmall,
                         color = Color(0xFF8E96A4)
                     )
@@ -1126,7 +1442,32 @@ fun ThumbZonePdfStudioApp(sharedUris: MutableList<Uri>) {
         )
     }
 
-    // Top-bar History Dialog (Up to 50 files with Open, Locate Folder & Share)
+    // Prompt for optional on-demand OCR after saving a scan/image PDF
+    if (activeDialog == "scan_ready_prompt_ocr") {
+        AlertDialog(
+            onDismissRequest = { activeDialog = null },
+            title = { Text("Scan Saved", style = MaterialTheme.typography.titleLarge) },
+            text = {
+                Text(
+                    "Saved without OCR. Run OCR now to extract text and create a searchable PDF?",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val urisCopy = activeScanUris
+                    val baseCopy = activeScanBaseName
+                    activeDialog = null
+                    triggerOcrOnDemand(urisCopy, baseCopy)
+                }) { Text("Run OCR") }
+            },
+            dismissButton = {
+                TextButton(onClick = { activeDialog = null }) { Text("Keep As-Is") }
+            }
+        )
+    }
+
+    // Top-bar History Dialog (Up to 50 files)
     if (showHistoryDialog) {
         AlertDialog(
             onDismissRequest = { showHistoryDialog = false },
@@ -1249,7 +1590,6 @@ fun ThumbZonePdfStudioApp(sharedUris: MutableList<Uri>) {
         )
     }
 
-    // Compress Dialog: Compact, Balanced, and Custom Size (KB)
     if (activeDialog == "compress" && pickedSingleUri != null) {
         AlertDialog(
             onDismissRequest = { activeDialog = null },
@@ -1309,6 +1649,7 @@ fun ThumbZonePdfStudioApp(sharedUris: MutableList<Uri>) {
                     enabled = compressMode != "target" || targetKb >= 20,
                     onClick = {
                         val src = pickedSingleUri!!
+                        val outName = buildActionFileName(pickedSingleBaseName, "Compressed")
                         val chosenMode = compressMode
                         val q = compressQuality.toInt()
                         val d = compressMaxDim.toInt()
@@ -1329,11 +1670,11 @@ fun ThumbZonePdfStudioApp(sharedUris: MutableList<Uri>) {
                                 )
                                 val bKb = before / 1024
                                 val aKb = after / 1024
-                                recordOutput(outUri, "Compressed_Document.pdf", "$bKb KB → $aKb KB")
+                                recordOutput(outUri, outName, "$bKb KB → $aKb KB")
                                 isBusy = false
                             }
                         }
-                        saveFileLauncher.launch("Compressed_Document.pdf")
+                        saveFileLauncher.launch(outName)
                     }
                 ) { Text("Save") }
             },
@@ -1366,17 +1707,18 @@ fun ThumbZonePdfStudioApp(sharedUris: MutableList<Uri>) {
             confirmButton = {
                 Button(onClick = {
                     val src = pickedSingleUri!!
+                    val outName = buildActionFileName(pickedSingleBaseName, "Extracted")
                     val spec = splitRangeInput
                     activeDialog = null
                     pendingSaveAction = { outUri ->
                         scope.launch {
                             isBusy = true
                             val count = PdfEngine.extractPageRange(context, src, outUri, spec)
-                            recordOutput(outUri, "Extracted_Pages.pdf", "$count pages ($spec)")
+                            recordOutput(outUri, outName, "$count pages ($spec)")
                             isBusy = false
                         }
                     }
-                    saveFileLauncher.launch("Extracted_Pages.pdf")
+                    saveFileLauncher.launch(outName)
                 }) { Text("Save") }
             },
             dismissButton = { TextButton(onClick = { activeDialog = null }) { Text("Cancel") } }
@@ -1398,17 +1740,18 @@ fun ThumbZonePdfStudioApp(sharedUris: MutableList<Uri>) {
             confirmButton = {
                 Button(onClick = {
                     val src = pickedSingleUri!!
+                    val outName = buildActionFileName(pickedSingleBaseName, "Watermarked")
                     val text = watermarkInput
                     activeDialog = null
                     pendingSaveAction = { outUri ->
                         scope.launch {
                             isBusy = true
                             PdfEngine.addTextWatermark(context, src, outUri, text)
-                            recordOutput(outUri, "Watermarked_Document.pdf", "Watermark: $text")
+                            recordOutput(outUri, outName, "Watermark: $text")
                             isBusy = false
                         }
                     }
-                    saveFileLauncher.launch("Watermarked_Document.pdf")
+                    saveFileLauncher.launch(outName)
                 }) { Text("Save") }
             },
             dismissButton = { TextButton(onClick = { activeDialog = null }) { Text("Cancel") } }
@@ -1445,17 +1788,18 @@ fun ThumbZonePdfStudioApp(sharedUris: MutableList<Uri>) {
             confirmButton = {
                 Button(enabled = userPwd.isNotBlank() || ownerPwd.isNotBlank(), onClick = {
                     val src = pickedSingleUri!!
+                    val outName = buildActionFileName(pickedSingleBaseName, "Locked")
                     val uPass = userPwd; val oPass = ownerPwd.ifBlank { userPwd }
                     activeDialog = null
                     pendingSaveAction = { outUri ->
                         scope.launch {
                             isBusy = true
                             PdfEngine.protectPdf(context, src, outUri, uPass, oPass, allowPrint, allowCopy)
-                            recordOutput(outUri, "Protected_Document.pdf", "128-bit Locked")
+                            recordOutput(outUri, outName, "128-bit Locked")
                             isBusy = false
                         }
                     }
-                    saveFileLauncher.launch("Protected_Document.pdf")
+                    saveFileLauncher.launch(outName)
                 }) { Text("Save") }
             },
             dismissButton = { TextButton(onClick = { activeDialog = null }) { Text("Cancel") } }
@@ -1475,20 +1819,22 @@ fun ThumbZonePdfStudioApp(sharedUris: MutableList<Uri>) {
             },
             confirmButton = {
                 Button(enabled = unlockPwd.isNotBlank(), onClick = {
-                    val src = pickedSingleUri!!; val pwd = unlockPwd
+                    val src = pickedSingleUri!!
+                    val outName = buildActionFileName(pickedSingleBaseName, "Unlocked")
+                    val pwd = unlockPwd
                     activeDialog = null
                     pendingSaveAction = { outUri ->
                         scope.launch {
                             try {
                                 isBusy = true
                                 PdfEngine.unlockPdf(context, src, outUri, pwd)
-                                recordOutput(outUri, "Unlocked_Document.pdf", "Password removed")
+                                recordOutput(outUri, outName, "Password removed")
                             } catch (e: Exception) {
                                 Toast.makeText(context, "Invalid password: ${e.message}", Toast.LENGTH_LONG).show()
                             } finally { isBusy = false }
                         }
                     }
-                    saveFileLauncher.launch("Unlocked_Document.pdf")
+                    saveFileLauncher.launch(outName)
                 }) { Text("Unlock") }
             },
             dismissButton = { TextButton(onClick = { activeDialog = null }) { Text("Cancel") } }
