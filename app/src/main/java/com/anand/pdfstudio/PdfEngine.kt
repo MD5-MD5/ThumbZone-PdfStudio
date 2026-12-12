@@ -68,7 +68,6 @@ object PdfEngine {
                     }
                 }
                 "compact" -> {
-                    // Always rebuilds pages cleanly so Compact shrinks reliably every time
                     renderCompressedPdfToFile(
                         tempIn = tempIn,
                         outFile = tempOut,
@@ -78,9 +77,7 @@ object PdfEngine {
                     )
                 }
                 else -> {
-                    // Balanced: try lossless-text image downsampling first
                     downsampleEmbeddedImages(tempIn, tempOut, jpegQuality, maxDimension, grayscale)
-                    // If file barely shrank (e.g. vector/form bloat), rebuild pages cleanly
                     if (!tempOut.exists() || tempOut.length() >= (beforeBytes * 0.92).toLong()) {
                         renderCompressedPdfToFile(tempIn, tempOut, maxDimension, jpegQuality, grayscale)
                     }
@@ -182,7 +179,6 @@ object PdfEngine {
         targetBytes: Long,
         userGrayscale: Boolean
     ) {
-        // Ordered from highest visual quality down to extreme compression
         val tiers = listOf(
             CompressionTier(1600, 82, false),
             CompressionTier(1400, 72, false),
@@ -207,7 +203,6 @@ object PdfEngine {
         var foundFit = false
 
         try {
-            // Binary search finds the best quality that fits <= targetBytes in only 3-4 tries
             while (low <= high) {
                 val mid = (low + high) / 2
                 val t = tiers[mid]
@@ -221,14 +216,13 @@ object PdfEngine {
                 if (probeFile.length() <= targetBytes) {
                     probeFile.copyTo(outFile, overwrite = true)
                     foundFit = true
-                    high = mid - 1 // Try higher quality
+                    high = mid - 1
                 } else {
-                    low = mid + 1 // Need smaller output
+                    low = mid + 1
                 }
             }
 
             if (!foundFit) {
-                // Fallback to smallest possible result
                 probeFile.copyTo(outFile, overwrite = true)
             }
         } finally {
@@ -319,8 +313,60 @@ object PdfEngine {
         tempIn.delete()
     }
 
-    /** 4. ML KIT OCR FOR BOTH SCANNED PDFs AND IMAGES -> SEARCHABLE PDF + RAW TEXT */
-    suspend fun createSearchablePdfAndText(
+    /** 4A. SAVE SCANNED / IMPORTED FILES AS PDF WITHOUT AUTOMATIC OCR */
+    suspend fun createPdfFromFilesWithoutOcr(
+        context: Context,
+        inputUris: List<Uri>,
+        outputUri: Uri
+    ): Pair<Int, Long> = withContext(Dispatchers.IO) {
+        val tempOut = File(context.cacheDir, "scan_plain_out.pdf")
+        var pageCounter = 0
+
+        PDDocument(MemoryUsageSetting.setupTempFileOnly()).use { doc ->
+            for (uri in inputUris) {
+                val mime = context.contentResolver.getType(uri) ?: ""
+                val isPdf = mime.contains("pdf", ignoreCase = true) ||
+                    uri.toString().lowercase().endsWith(".pdf")
+
+                if (isPdf) {
+                    val tempPdf = copyUriToTemp(context, uri, "scan_src_$pageCounter.pdf")
+                    try {
+                        PDDocument.load(tempPdf, MemoryUsageSetting.setupTempFileOnly()).use { srcDoc ->
+                            for (i in 0 until srcDoc.numberOfPages) {
+                                doc.importPage(srcDoc.getPage(i))
+                                pageCounter++
+                            }
+                        }
+                    } finally {
+                        tempPdf.delete()
+                    }
+                } else {
+                    val rawBmp = decodeSampledBitmap(context, uri, 2000) ?: continue
+                    pageCounter++
+                    val w = rawBmp.width.toFloat()
+                    val h = rawBmp.height.toFloat()
+                    val page = PDPage(PDRectangle(w, h))
+                    doc.addPage(page)
+                    val pdImage = JPEGFactory.createFromImage(doc, rawBmp, 0.85f)
+                    PDPageContentStream(doc, page).use { cs ->
+                        cs.drawImage(pdImage, 0f, 0f, w, h)
+                    }
+                    rawBmp.recycle()
+                }
+            }
+            doc.save(tempOut)
+        }
+
+        val finalBytes = tempOut.length()
+        context.contentResolver.openOutputStream(outputUri)?.use { out ->
+            tempOut.inputStream().use { it.copyTo(out) }
+        }
+        tempOut.delete()
+        Pair(pageCounter, finalBytes)
+    }
+
+    /** 4B. ON-DEMAND OCR FOR BOTH PDFs AND IMAGES -> SEARCHABLE PDF + RAW TEXT */
+    suspend fun runOcrOnFiles(
         context: Context,
         inputUris: List<Uri>,
         outputUri: Uri?
@@ -469,7 +515,7 @@ object PdfEngine {
         finalSize
     }
 
-    /** 6. PAGE THUMBNAILS + ORGANIZE */
+    /** 6. PAGE THUMBNAILS + HIGH-RES PREVIEW + ORGANIZE */
     suspend fun renderPageThumbnails(context: Context, inputUri: Uri): List<Bitmap> =
         withContext(Dispatchers.IO) {
             val temp = copyUriToTemp(context, inputUri, "thumb_src.pdf")
@@ -490,6 +536,33 @@ object PdfEngine {
             }
             temp.delete()
             bitmaps
+        }
+
+    suspend fun renderSingleFullPage(context: Context, inputUri: Uri, pageIndex: Int): Bitmap? =
+        withContext(Dispatchers.IO) {
+            val temp = copyUriToTemp(context, inputUri, "full_page_src.pdf")
+            var result: Bitmap? = null
+            try {
+                ParcelFileDescriptor.open(temp, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                    PdfRenderer(pfd).use { renderer ->
+                        if (pageIndex in 0 until renderer.pageCount) {
+                            renderer.openPage(pageIndex).use { page ->
+                                val scale = 1400f / maxOf(page.width, page.height).coerceAtLeast(1)
+                                val w = (page.width * scale).toInt().coerceAtLeast(120)
+                                val h = (page.height * scale).toInt().coerceAtLeast(120)
+                                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                                bmp.eraseColor(Color.WHITE)
+                                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                result = bmp
+                            }
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            } finally {
+                temp.delete()
+            }
+            result
         }
 
     data class PageTransform(val originalIndex: Int, val rotationDegrees: Int)
